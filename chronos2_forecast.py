@@ -19,6 +19,9 @@ Chronos-2 공변량 기반 시계열 예측 (일간 / 주간 / 월간)
       --past-covariates leading_index fx_rate \
       --future-covariates policy_rate --future-data data/sample_future_covariates.csv \
       --horizons D=30 W=12 M=6 --output-dir outputs
+
+주간·월간은 기본적으로(--period-anchor auto) 마지막 주/월이 끝나지 않았으면 마지막 데이터 날짜를 기준으로
+1주 / 1개월 간격으로 나눠, 주 중간·월 중간에 실행해도 최신 일간 데이터가 반영되도록 합니다.
 """
 
 from __future__ import annotations
@@ -40,6 +43,10 @@ FREQ_KO = {"D": "일간", "W": "주간", "M": "월간"}
 DEFAULT_HORIZONS = {"D": 30, "W": 12, "M": 6}
 # 그래프에 보여줄 과거 구간 길이(최소값)
 HISTORY_POINTS = {"D": 120, "W": 52, "M": 36}
+# --return-covariates로 만드는 로그 수익률 컬럼 이름의 접미사 (예: sox → sox_logret)
+RET_SUFFIX = "_logret"
+WEEKDAY_ABBR = ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"]
+DEFAULT_CONTEXT_LENGTH = 512
 
 # 그래프 색상 (categorical 고정 순서)
 C_ACTUAL = "#257de0"  # 실제값 / 과거값
@@ -63,16 +70,25 @@ class Config:
     past_covariates: list[str] | None = None  # None → 자동(나머지 숫자형 컬럼 전부)
     future_covariates: list[str] = field(default_factory=list)
     future_data_path: Path | None = None
+    # 로그 수익률(log(x_t / x_t-1))로 바꿔 과거 공변량으로 추가할 컬럼 (원래 컬럼은 과거 공변량에 있을 때만 함께 들어감)
+    return_covariates: list[str] = field(default_factory=list)
     freqs: list[str] = field(default_factory=lambda: ["D", "W", "M"])
     horizons: dict[str, int] = field(default_factory=lambda: dict(DEFAULT_HORIZONS))
     backtest_windows: int = 3
+    # 백테스트 창 사이 간격(스텝 수) — 주기별. 없으면 horizon과 같음(창이 겹치지 않음).
+    # horizon보다 작게 주면 창이 겹치지만, 예측 기간이 달라도 같은 평가 구간·같은 시작 시점으로 비교할 수 있음
+    backtest_step: dict[str, int] = field(default_factory=dict)
     daily_freq: str = "auto"  # auto | D (달력일) | B (영업일)
     fill_method: str = "ffill"  # ffill | none
     keep_incomplete_period: bool = False
+    # 주간·월간 기간 나누는 기준: auto | calendar(금요일 마감 주, 월말) | latest(마지막 데이터 날짜 기준 1주/1개월 간격)
+    period_anchor: str = "auto"
     quantiles: list[float] = field(default_factory=lambda: [0.1, 0.5, 0.9])
     model_id: str = "amazon/chronos-2"
     device: str = "auto"
-    context_length: int | None = None
+    # Chronos-2에 넣는 최대 과거 길이 (None이면 모델 최대 8192).
+    # 지수처럼 수준이 장기 평균에서 크게 벗어난 시계열은 긴 컨텍스트에서 예측이 과거 수준 쪽으로 끌려가므로 512를 기본으로 둠
+    context_length: int | None = DEFAULT_CONTEXT_LENGTH
     output_dir: Path = Path("outputs")
     # ARIMA 기준선
     arima: bool = True
@@ -85,11 +101,13 @@ class Config:
 @dataclass
 class FreqData:
     key: str  # D / W / M
-    rule: str  # pandas 빈도 문자열 (B, D, W-FRI, ME ...)
+    rule: str | pd.DateOffset  # pandas 빈도 (B, D, W-FRI, ME, W-THU, DateOffset(months=1) ...)
     horizon: int
     history: pd.DataFrame  # index=timestamp, columns=[target, *covariates]
     future_known: pd.DataFrame | None  # index=예측 시점, columns=미래 공변량
     dropped_period: pd.Timestamp | None  # 미완성이라 제외한 마지막 구간
+    anchor: str = "calendar"  # calendar | latest (주간·월간 기간을 나눈 기준)
+    label: str = ""  # 화면·summary.json에 보여줄 빈도 설명
 
     @property
     def name(self) -> str:
@@ -222,7 +240,46 @@ def last_daily_step_in_period(label: pd.Timestamp, daily_freq: str) -> pd.Timest
     return pd.date_range(end=label, periods=1, freq=daily_freq)[0]
 
 
-def future_timestamps(last_ts: pd.Timestamp, rule: str, horizon: int) -> pd.DatetimeIndex:
+def anchor_timestamps(last_ts: pd.Timestamp, key: str, start: pd.Timestamp) -> pd.DatetimeIndex:
+    """마지막 날짜에서 1주 / 1개월씩 거슬러 올라간 기준 시점들 (start 이후만).
+    월간은 pandas DateOffset(months=k)를 써서 31일처럼 없는 날짜는 그 달 말일로 맞춥니다."""
+    unit = "weeks" if key == "W" else "months"
+    stamps, k = [], 0
+    while (ts := last_ts - pd.DateOffset(**{unit: k})) >= start:
+        stamps.append(ts)
+        k += 1
+    return pd.DatetimeIndex(stamps[::-1])
+
+
+def latest_anchor_rule(last_ts: pd.Timestamp, key: str) -> tuple[str | pd.DateOffset, str]:
+    """마지막 날짜 기준 기간의 pandas 빈도와 설명. 주간은 그 요일로 끝나는 주(W-THU 등), 월간은 매월 같은 날짜."""
+    if key == "W":
+        rule = f"W-{WEEKDAY_ABBR[last_ts.dayofweek]}"
+        return rule, rule
+    return pd.DateOffset(months=1), f"매월 {last_ts.day}일"
+
+
+def sample_asof(df: pd.DataFrame, stamps: pd.DatetimeIndex) -> pd.DataFrame:
+    """각 시점에 대해 그 날짜(포함) 이전의 마지막 행을 가져옵니다 (휴일·주말이면 직전 거래일 값)."""
+    pos = df.index.searchsorted(stamps, side="right") - 1
+    if (pos < 0).any():
+        raise ValueError(f"데이터 시작({df.index[0].date()}) 이전 시점은 만들 수 없습니다.")
+    out = df.iloc[pos].copy()
+    out.index = pd.DatetimeIndex(stamps, name=TS_COL)
+    return out
+
+
+def add_return_columns(df: pd.DataFrame, cols: list[str]) -> pd.DataFrame:
+    """지정한 컬럼의 로그 수익률 컬럼(접미사 _logret)을 추가. 주간·월간은 기간 간 수익률이 됩니다."""
+    if not cols:
+        return df
+    out = df.copy()
+    for c in cols:
+        out[f"{c}{RET_SUFFIX}"] = np.log(out[c].astype(float)).diff()
+    return out
+
+
+def future_timestamps(last_ts: pd.Timestamp, rule: str | pd.DateOffset, horizon: int) -> pd.DatetimeIndex:
     """Chronos-2가 내부적으로 만드는 예측 시점과 동일한 방식으로 생성."""
     offset = pd.tseries.frequencies.to_offset(rule)
     with warnings.catch_warnings():
@@ -266,6 +323,27 @@ def resolve_columns(cfg: Config, raw: pd.DataFrame) -> tuple[list[str], list[str
     return past_covs, future_covs
 
 
+def resolve_return_covariates(cfg: Config, raw: pd.DataFrame, future_covs: list[str]) -> list[str]:
+    """--return-covariates 검증. Chronos-2에 과거 공변량으로 들어갈 로그 수익률 컬럼 이름 목록을 돌려줍니다."""
+    names = []
+    for c in dict.fromkeys(cfg.return_covariates):
+        if c not in raw.columns:
+            raise ValueError(f"수익률 공변량 컬럼 '{c}'이 데이터에 없습니다. 컬럼 목록: {list(raw.columns)}")
+        if c == cfg.target:
+            raise ValueError(f"'{c}'는 타깃이므로 수익률 공변량으로 지정할 수 없습니다.")
+        if c in future_covs:
+            raise ValueError(f"'{c}'는 미래 공변량이므로 수익률 공변량으로 지정할 수 없습니다.")
+        if not pd.api.types.is_numeric_dtype(raw[c]):
+            raise ValueError(f"수익률 공변량 '{c}'은 숫자형이어야 합니다 (현재 {raw[c].dtype}).")
+        if (raw[c].dropna() <= 0).any():
+            raise ValueError(f"수익률 공변량 '{c}'에 0 이하 값이 있어 로그 수익률을 계산할 수 없습니다.")
+        name = f"{c}{RET_SUFFIX}"
+        if name in raw.columns:
+            raise ValueError(f"'{name}' 컬럼이 이미 데이터에 있어 수익률 공변량 이름과 겹칩니다.")
+        names.append(name)
+    return names
+
+
 def build_future_daily(
     cfg: Config, hist_daily: pd.DataFrame, future_covs: list[str], daily_freq: str
 ) -> pd.DataFrame | None:
@@ -294,18 +372,39 @@ def build_freq_data(
     future_daily: pd.DataFrame | None,
     future_covs: list[str],
     daily_freq: str,
+    model_cols: list[str],
 ) -> FreqData:
-    rule = period_rule(key, daily_freq)
-    horizon = int(cfg.horizons[key])
-    hist = daily.copy() if key == "D" else resample_last(daily, rule, cfg.fill_method)
+    """주기별 입력 만들기. model_cols = Chronos-2에 넣을 공변량 (과거 + 수익률 + 미래 공변량).
 
-    # 마지막 주/월이 아직 끝나지 않았으면 그 구간의 'last' 값은 기간 말 값이 아니므로 제외
-    dropped = None
-    if key != "D" and not cfg.keep_incomplete_period:
+    주간·월간 기간 나누기 (cfg.period_anchor)
+      - calendar: 금요일(달력일 데이터면 일요일) 마감 주 / 월말. 아직 끝나지 않은 마지막 주·월은 제외
+      - latest  : 마지막 데이터 날짜에서 1주 / 1개월씩 거슬러 올라간 시점 (목요일에 끝나면 매주 목요일, 3일이면 매월 3일)
+      - auto    : 마지막 주·월이 끝났으면 calendar, 아니면 latest → 주 중간·월 중간에 실행해도 최신 데이터 반영
+    """
+    horizon = int(cfg.horizons[key])
+    dropped, anchor = None, "calendar"
+    if key == "D":
+        rule = label = daily_freq
+        hist = daily.copy()
+    else:
+        rule = label = period_rule(key, daily_freq)
+        hist = resample_last(daily, rule, cfg.fill_method)
         last_label = hist.index[-1]
-        if daily.index[-1] < last_daily_step_in_period(last_label, daily_freq):
+        complete = daily.index[-1] >= last_daily_step_in_period(last_label, daily_freq)
+        use_latest = cfg.period_anchor == "latest" or (
+            cfg.period_anchor == "auto" and not complete and not cfg.keep_incomplete_period
+        )
+        if use_latest:
+            anchor = "latest"
+            last_ts = daily.index[-1]
+            rule, label = latest_anchor_rule(last_ts, key)
+            hist = sample_asof(daily, anchor_timestamps(last_ts, key, daily.index[0]))
+        elif not complete and not cfg.keep_incomplete_period:
+            # 마지막 주/월이 아직 끝나지 않았으면 그 구간의 'last' 값은 기간 말 값이 아니므로 제외
             dropped = last_label
             hist = hist.iloc[:-1]
+
+    hist = add_return_columns(hist, cfg.return_covariates)[[cfg.target, *model_cols]]
 
     future_known = None
     if future_covs:
@@ -316,11 +415,15 @@ def build_freq_data(
                 f"[{FREQ_KO[key]}] 미래 공변량 값이 {need_until.date()}까지 필요하지만 "
                 f"{future_daily.index[-1].date()}까지만 있습니다. 미래 공변량 파일을 늘리거나 horizon을 줄여주세요."
             )
-        fk = future_daily if key == "D" else resample_last(future_daily, rule, cfg.fill_method)
-        future_known = fk.reindex(fts)
+        if key == "D":
+            future_known = future_daily.reindex(fts)
+        elif anchor == "latest":
+            future_known = sample_asof(future_daily, fts)
+        else:
+            future_known = resample_last(future_daily, rule, cfg.fill_method).reindex(fts)
         future_known.index.name = TS_COL
 
-    return FreqData(key, rule, horizon, hist, future_known, dropped)
+    return FreqData(key, rule, horizon, hist, future_known, dropped, anchor, label)
 
 
 # --------------------------------------------------------------------------------------
@@ -497,15 +600,29 @@ def compute_metrics(df: pd.DataFrame, q_lo: float | None, q_hi: float | None) ->
     return out
 
 
+def backtest_step(cfg: Config, fd: FreqData) -> int:
+    """백테스트 창 간격 (지정하지 않으면 horizon → 창이 겹치지 않음)."""
+    step = int(cfg.backtest_step.get(fd.key, fd.horizon))
+    if step < 1:
+        raise ValueError(f"[{FREQ_KO[fd.key]}] 백테스트 간격은 1 이상이어야 합니다 (현재 {step}).")
+    return step
+
+
 def run_backtest(
     pipe, fd: FreqData, cfg: Config, covariate_cols: list[str], future_covs: list[str]
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """최근 구간을 겹치지 않는 n개 창으로 떼어 내 예측 → 실제값과 비교 (rolling-origin).
+    """최근 구간을 n개 창으로 떼어 내 예측 → 실제값과 비교 (rolling-origin).
+    마지막 창은 데이터 끝에서 끝나고, 그 앞의 창들은 step(기본 = horizon, 겹치지 않음)씩 앞에서 시작합니다.
     모든 창을 item_id로 구분해 한 번의 호출로 일괄 예측합니다."""
     hist, h = fd.history, fd.horizon
+    step = backtest_step(cfg, fd)
     n = len(hist)
     min_context = max(2 * h, 10)
-    cutoffs = [n - i * h for i in range(cfg.backtest_windows, 0, -1) if n - i * h >= min_context]
+    cutoffs = [c for j in range(cfg.backtest_windows - 1, -1, -1) if (c := n - h - j * step) >= min_context]
+    if cutoffs and step != h:
+        span = f"{hist.index[cutoffs[0] - 1].date()} ~ {hist.index[cutoffs[-1] - 1].date()}"
+        overlap = "창끼리 겹침" if step < h else "창 사이에 빈 구간 있음"
+        print(f"  [{FREQ_KO[fd.key]}] 백테스트 창 {len(cutoffs)}개, {step}스텝 간격 (h={h}, {overlap}), 시작 시점 {span}")
     if not cutoffs:
         print(f"  ! [{FREQ_KO[fd.key]}] 데이터가 짧아 백테스트를 건너뜁니다 (필요: {min_context + h}개 이상, 현재 {n}개).")
         return pd.DataFrame(), pd.DataFrame()
@@ -565,6 +682,8 @@ def run_backtest(
     bt = pd.concat(preds).merge(actual, on=[ID_COL, TS_COL], how="inner")
     bt = bt.rename(columns={ID_COL: "window"})
     bt.insert(0, "freq", fd.name)
+    # 예측 스텝 (1 = 시작 시점 다음 첫 시점): 예측 기간별 오차를 보려면 이 열로 묶으면 됨
+    bt["step"] = hist.index.get_indexer(bt[TS_COL]) - hist.index.get_indexer(bt["cutoff"])
 
     rows = []
     for model, g in bt.groupby("model", sort=False):
@@ -601,6 +720,16 @@ def _style_axes(ax, title: str, ylabel: str) -> None:
     ax.legend(frameon=False, loc="upper left", fontsize=9)
 
 
+def _interval(ax, x, lo, hi, color: str, alpha: float, width: float, label: str | None = None) -> None:
+    """예측구간 그리기. 시점이 하나뿐이면(h=1) fill_between이 보이지 않으므로 세로 막대로 그립니다."""
+    x = pd.DatetimeIndex(x)
+    if len(x) > 1:
+        ax.fill_between(x, lo, hi, color=color, alpha=alpha, lw=0, label=label)
+    else:
+        ax.vlines(x, np.asarray(lo, float), np.asarray(hi, float), colors=color, alpha=min(1.0, alpha * 2),
+                  lw=width, label=label)
+
+
 def plot_forecast(fd: FreqData, forecast: pd.DataFrame, cfg: Config, path: Path, q_lo, q_hi) -> None:
     import matplotlib
 
@@ -613,14 +742,15 @@ def plot_forecast(fd: FreqData, forecast: pd.DataFrame, cfg: Config, path: Path,
     ax.plot(hist.index, hist.values, color=C_ACTUAL, lw=2, label="history")
     # 과거 마지막 점과 예측을 이어서 그리기
     x = [hist.index[-1], *forecast[TS_COL]]
-    ax.plot(x, [hist.iloc[-1], *forecast["median"]], color=C_COV, lw=2, label="Chronos-2 forecast (median)")
+    marker = "o" if len(forecast) == 1 else None  # 한 스텝뿐이면 예측 점을 표시
+    ax.plot(x, [hist.iloc[-1], *forecast["median"]], color=C_COV, lw=2, marker=marker, ms=5,
+            label="Chronos-2 forecast (median)")
     if q_lo is not None:
-        ax.fill_between(
-            forecast[TS_COL], forecast[q_name(q_lo)], forecast[q_name(q_hi)],
-            color=C_COV, alpha=0.18, lw=0, label=f"{int(q_lo*100)}-{int(q_hi*100)}% interval",
-        )
+        _interval(ax, forecast[TS_COL], forecast[q_name(q_lo)], forecast[q_name(q_hi)], C_COV, 0.18, 10,
+                  label=f"{q_lo*100:g}-{q_hi*100:g}% interval")
     if "arima_median" in forecast:
-        ax.plot(x, [hist.iloc[-1], *forecast["arima_median"]], color=C_ARIMA, lw=2, label="ARIMA baseline")
+        ax.plot(x, [hist.iloc[-1], *forecast["arima_median"]], color=C_ARIMA, lw=2, marker=marker, ms=5,
+                label="ARIMA baseline")
     ax.axvline(hist.index[-1], color=C_MUTED, lw=1)
     _style_axes(ax, f"Chronos-2 {fd.name} forecast - {cfg.target} (h={fd.horizon})", cfg.target)
     fig.tight_layout()
@@ -634,6 +764,12 @@ def plot_backtest(fd: FreqData, bt: pd.DataFrame, cfg: Config, path: Path) -> No
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
+    # 창이 겹치면(--backtest-step < horizon) 그림이 겹쳐 보이지 않으므로, 마지막 창부터 겹치지 않는 창만 그림
+    cuts = sorted(bt["cutoff"].unique())
+    stride = -(-fd.horizon // backtest_step(cfg, fd))  # ceil(h / step)
+    shown = cuts[::-1][::stride][::-1]
+    n_all = len(cuts)
+    bt = bt[bt["cutoff"].isin(shown)]
     first_cut = bt["cutoff"].min()
     start_pos = max(0, fd.history.index.get_loc(first_cut) - 2 * fd.horizon)
     actual = fd.history[cfg.target].iloc[start_pos:]
@@ -641,17 +777,21 @@ def plot_backtest(fd: FreqData, bt: pd.DataFrame, cfg: Config, path: Path) -> No
     ax.plot(actual.index, actual.values, color=C_ACTUAL, lw=2, label="actual")
     styles = {"chronos2_univariate": (C_UNI, "Chronos-2 univariate"), "chronos2_covariates": (C_COV, "Chronos-2 + covariates"),
               "arima": (C_ARIMA, "ARIMA")}
+    main_model = "chronos2_covariates" if "chronos2_covariates" in set(bt["model"]) else "chronos2_univariate"
+    n_windows = bt["window"].nunique()
+    bar = max(1.5, min(6.0, 300 / max(n_windows, 1)))  # h=1일 때 구간 막대 굵기 (창이 많을수록 가늘게)
     for model, (color, label) in styles.items():
         sub = bt[bt["model"] == model]
         for i, (_, g) in enumerate(sub.groupby("window")):
-            ax.plot(g[TS_COL], g["median"], color=color, lw=2, label=label if i == 0 else None)
-            main_model = "chronos2_covariates" if "chronos2_covariates" in set(bt["model"]) else "chronos2_univariate"
-            if model == main_model:
-                if g["q_lo"].notna().all():
-                    ax.fill_between(g[TS_COL], g["q_lo"], g["q_hi"], color=color, alpha=0.15, lw=0)
+            # 창마다 시점이 하나뿐이면(h=1) 선이 그려지지 않으므로 점으로 표시
+            ax.plot(g[TS_COL], g["median"], color=color, lw=2, marker="o" if len(g) == 1 else None, ms=4,
+                    label=label if i == 0 else None)
+            if model == main_model and g["q_lo"].notna().all():
+                _interval(ax, g[TS_COL], g["q_lo"], g["q_hi"], color, 0.15, bar)
     for cut in sorted(bt["cutoff"].unique()):
         ax.axvline(cut, color=C_MUTED, lw=1)
-    _style_axes(ax, f"Backtest ({fd.name}, {bt['window'].nunique()} windows x h={fd.horizon})", cfg.target)
+    note = f", showing {len(shown)} non-overlapping" if len(shown) < n_all else ""
+    _style_axes(ax, f"Backtest ({fd.name}, {n_all} windows x h={fd.horizon}{note})", cfg.target)
     fig.tight_layout()
     fig.savefig(path)
     plt.close(fig)
@@ -666,12 +806,17 @@ def run(cfg: Config, do_backtest: bool = True) -> None:
         cfg.quantiles = sorted([*cfg.quantiles, 0.5])
     q_lo, q_hi = min(cfg.quantiles), max(cfg.quantiles)
     q_lo, q_hi = (q_lo, q_hi) if q_lo < 0.5 < q_hi else (None, None)
+    if cfg.period_anchor not in ("auto", "calendar", "latest"):
+        raise ValueError(f"period_anchor는 auto / calendar / latest 중 하나여야 합니다 (현재 '{cfg.period_anchor}').")
 
     # 1) 데이터 로드
     raw = load_daily(cfg.data_path, cfg.date_col, cfg.sheets)
     past_covs, future_covs = resolve_columns(cfg, raw)
-    covariate_cols = past_covs + future_covs
-    raw = raw[[cfg.target, *covariate_cols]]
+    ret_covs = resolve_return_covariates(cfg, raw, future_covs)
+    # Chronos-2에 들어가는 공변량: 과거 공변량 + 수익률 공변량(과거) + 미래 공변량
+    covariate_cols = past_covs + ret_covs + future_covs
+    source_cols = list(dict.fromkeys([*past_covs, *future_covs, *cfg.return_covariates]))
+    raw = raw[[cfg.target, *source_cols]]
     raw = raw.loc[raw[cfg.target].first_valid_index() :]  # 타깃 시작 전 구간 제거
 
     daily_freq = detect_daily_freq(raw.index) if cfg.daily_freq == "auto" else cfg.daily_freq
@@ -687,8 +832,12 @@ def run(cfg: Config, do_backtest: bool = True) -> None:
     print(f"과거 공변량  : {past_covs or '(없음)'}")
     print(f"미래 공변량  : {future_covs or '(없음)'}"
           + (f"  ← {cfg.future_data_path} (~{future_daily.index[-1].date()})" if future_covs else ""))
+    if ret_covs:
+        print(f"수익률 공변량: {ret_covs}  (로그 수익률, 과거 공변량으로 사용)")
+    print(f"컨텍스트 길이: {cfg.context_length or '모델 최대(8192)'}")
+    print(f"주간·월간 기준: {cfg.period_anchor}")
 
-    report = column_report(raw, [cfg.target, *covariate_cols])
+    report = column_report(raw, [cfg.target, *source_cols])
     print("\n변수별 데이터 기간 (원본 기준)")
     print(report.to_string(index=False))
     late = report.loc[report["start"] > report["start"].iloc[0], "column"].tolist()
@@ -704,11 +853,14 @@ def run(cfg: Config, do_backtest: bool = True) -> None:
 
     datasets: dict[str, FreqData] = {}
     for key in cfg.freqs:
-        fd = build_freq_data(key, cfg, daily, future_daily, future_covs, daily_freq)
+        fd = build_freq_data(key, cfg, daily, future_daily, future_covs, daily_freq, covariate_cols)
         datasets[key] = fd
-        msg = f"[{FREQ_KO[key]}] 빈도={fd.rule:<6} 길이={len(fd.history):>5}  예측={fd.horizon}스텝"
+        msg = f"[{FREQ_KO[key]}] 빈도={fd.label:<6} 길이={len(fd.history):>5}  예측={fd.horizon}스텝"
         if fd.dropped_period is not None:
             msg += f"  (미완성 구간 {fd.dropped_period.date()} 제외)"
+        if fd.anchor == "latest":
+            unit = "1주" if key == "W" else "1개월"
+            msg += f"  (마지막 날짜 {fd.history.index[-1].date()} 기준 {unit} 간격 → 최신 데이터 반영)"
         print(msg)
 
     pipe = load_pipeline(cfg.model_id, cfg.device)
@@ -755,7 +907,8 @@ def run(cfg: Config, do_backtest: bool = True) -> None:
         plot_forecast(fd, forecast, cfg, cfg.output_dir / f"forecast_{fd.name}.png", q_lo, q_hi)
 
         summary["results"][fd.name] = {
-            "rule": fd.rule,
+            "rule": fd.label,
+            "period_anchor": fd.anchor if key != "D" else None,
             "history_length": len(fd.history),
             "history_end": str(fd.history.index[-1].date()),
             "dropped_incomplete_period": str(fd.dropped_period.date()) if fd.dropped_period is not None else None,
@@ -775,18 +928,23 @@ def run(cfg: Config, do_backtest: bool = True) -> None:
     print(f"\n완료. 결과 폴더: {cfg.output_dir.resolve()}")
 
 
-def parse_horizons(items: list[str] | None) -> dict[str, int]:
-    horizons = dict(DEFAULT_HORIZONS)
+def parse_freq_ints(items: list[str] | None, defaults: dict[str, int], option: str) -> dict[str, int]:
+    """'D=30 W=12 M=6' 형식 → {'D': 30, 'W': 12, 'M': 6} (defaults 위에 덮어씀)."""
+    out = dict(defaults)
     for item in items or []:
         try:
             k, v = item.split("=")
             k = k.strip().upper()
             if k not in DEFAULT_HORIZONS:
                 raise ValueError
-            horizons[k] = int(v)
+            out[k] = int(v)
         except ValueError:
-            raise SystemExit(f"--horizons 형식 오류: '{item}' (예: D=30 W=12 M=6)")
-    return horizons
+            raise SystemExit(f"{option} 형식 오류: '{item}' (예: D=30 W=12 M=6)")
+    return out
+
+
+def parse_horizons(items: list[str] | None) -> dict[str, int]:
+    return parse_freq_ints(items, DEFAULT_HORIZONS, "--horizons")
 
 
 def parse_args(argv: list[str] | None = None) -> tuple[Config, bool]:
@@ -802,21 +960,31 @@ def parse_args(argv: list[str] | None = None) -> tuple[Config, bool]:
                    help="과거값만 아는 공변량 컬럼들. 생략하면 나머지 숫자형 컬럼 전부, 빈 값으로 주면 사용 안 함")
     p.add_argument("--future-covariates", nargs="*", default=[], help="미래값도 아는 공변량 컬럼들")
     p.add_argument("--future-data", type=Path, default=None, help="미래 공변량의 예측 구간 값이 담긴 일간 파일")
+    p.add_argument("--return-covariates", nargs="*", default=[],
+                   help="로그 수익률로 바꿔 과거 공변량으로 추가할 컬럼들 (예: sox → sox_logret). "
+                        "원래 수준값은 --past-covariates에 있을 때만 함께 들어갑니다")
     p.add_argument("--freqs", nargs="+", default=["D", "W", "M"], choices=["D", "W", "M"], help="예측할 주기")
     p.add_argument("--horizons", nargs="*", default=None, help="주기별 예측 스텝 수 (예: D=30 W=12 M=6)")
     p.add_argument("--backtest-windows", type=int, default=3, help="백테스트 창 개수 (0이면 생략)")
+    p.add_argument("--backtest-step", nargs="*", default=None,
+                   help="주기별 백테스트 창 간격 (예: D=5 W=1). 기본은 horizon과 같아 창이 겹치지 않음. "
+                        "예측 기간이 다른 실행끼리 같은 평가 구간으로 비교할 때 사용")
     p.add_argument("--no-backtest", action="store_true", help="백테스트 생략")
     p.add_argument("--daily-freq", default="auto", choices=["auto", "D", "B"],
                    help="일간 빈도: D=달력일, B=영업일(주말 제외), auto=자동 판단")
     p.add_argument("--fill-method", default="ffill", choices=["ffill", "none"],
                    help="결측/휴일 처리: ffill=직전값, none=결측 그대로(Chronos-2가 처리)")
+    p.add_argument("--period-anchor", default="auto", choices=["auto", "calendar", "latest"],
+                   help="주간·월간 기간 기준: calendar=금요일 마감 주·월말(미완성 마지막 주·월 제외), "
+                        "latest=마지막 데이터 날짜 기준 1주·1개월 간격, auto=마지막 주·월이 끝났으면 calendar 아니면 latest")
     p.add_argument("--keep-incomplete-period", action="store_true",
-                   help="아직 끝나지 않은 마지막 주/월도 그대로 사용")
+                   help="calendar 기준에서 아직 끝나지 않은 마지막 주/월도 그대로 사용 (auto에서는 calendar로 고정)")
     p.add_argument("--quantiles", nargs="+", type=float, default=[0.1, 0.5, 0.9], help="예측 분위수")
     p.add_argument("--model", default="amazon/chronos-2",
                    help="모델 ID (amazon/chronos-2, autogluon/chronos-2-small 등) 또는 로컬 경로")
     p.add_argument("--device", default="auto", help="auto / cuda / cpu / mps")
-    p.add_argument("--context-length", type=int, default=None, help="사용할 최대 과거 길이 (기본: 모델 최대 8192)")
+    p.add_argument("--context-length", type=int, default=DEFAULT_CONTEXT_LENGTH,
+                   help="Chronos-2에 넣는 최대 과거 길이. 0이면 모델 최대(8192)")
     p.add_argument("--output-dir", type=Path, default=Path("outputs"), help="결과 저장 폴더")
     p.add_argument("--no-arima", action="store_true", help="ARIMA 기준선 생략")
     p.add_argument("--arima-max-train", type=int, default=1000, help="ARIMA 학습에 쓸 최근 관측치 수")
@@ -833,16 +1001,19 @@ def parse_args(argv: list[str] | None = None) -> tuple[Config, bool]:
         past_covariates=a.past_covariates,
         future_covariates=a.future_covariates,
         future_data_path=a.future_data,
+        return_covariates=list(a.return_covariates or []),
         freqs=list(dict.fromkeys(f.upper() for f in a.freqs)),
         horizons=parse_horizons(a.horizons),
+        backtest_step=parse_freq_ints(a.backtest_step, {}, "--backtest-step"),
         backtest_windows=a.backtest_windows,
         daily_freq=a.daily_freq,
         fill_method=a.fill_method,
         keep_incomplete_period=a.keep_incomplete_period,
+        period_anchor=a.period_anchor,
         quantiles=sorted(set(a.quantiles)),
         model_id=a.model,
         device=a.device,
-        context_length=a.context_length,
+        context_length=a.context_length if a.context_length and a.context_length > 0 else None,
         output_dir=a.output_dir,
         arima=not a.no_arima,
         arima_max_train=a.arima_max_train,
