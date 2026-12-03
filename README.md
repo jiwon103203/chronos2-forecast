@@ -135,6 +135,23 @@ date,       policy_rate
 ## 5. 백테스트 (정확도 평가)
 
 최근 구간을 겹치지 않는 `--backtest-windows`개(기본 3) 창으로 떼어 내고, 각 창 직전까지의 데이터로 예측한 뒤 실제값과 비교합니다 (rolling-origin).
+`backtest_predictions_*.csv`의 `step` 열은 예측 스텝(1 = 시작 시점 다음 첫 시점)이라, 예측 기간별 오차를 따로 볼 수 있습니다.
+
+### 예측 기간끼리 비교할 때: `--backtest-step`
+
+창은 기본적으로 예측 기간(h)만큼씩 겹치지 않게 뒤로 쌓입니다. 그래서 창 100개면 `D=5`는 최근 약 2년, `D=60`은 약 24년을 평가하게 되어
+예측 기간끼리 비교할 수 없습니다. `--backtest-step D=5 W=1`처럼 창 간격을 따로 주면 예측 기간과 상관없이
+5영업일(1주)마다 시작하는 창 100개, 즉 비슷한 약 2년 구간을 평가합니다 (h가 간격보다 길면 창끼리 겹칩니다).
+
+```bash
+python chronos2_forecast.py --data data/data.xlsx --target kospi --past-covariates vkospi usdkrw sox \
+    --freqs D W --horizons D=20 W=4 --backtest-windows 100 --backtest-step D=5 W=1 --no-arima --output-dir outputs_h20
+```
+
+- 일간 5영업일 = 주간 1주이므로 `D=20`과 `W=4`, `D=60`과 `W=12`는 시작 시점과 목표 날짜가 같아 일간 모델과 주간 모델을 직접 비교할 수 있습니다.
+- 창이 겹치면 이웃한 창의 오차가 서로 비슷하게 움직입니다. 창 수만큼 독립적인 표본이 생기는 것이 아니므로,
+  예측 기간이 길수록 같은 창 수라도 결론의 신뢰도가 낮습니다.
+- 그래프에는 겹치지 않는 창만 골라 그립니다.
 세 가지 모델을 비교합니다.
 
 | 모델 | 설명 |
@@ -198,6 +215,7 @@ ARIMA 기준선을 빼려면 `--no-arima`를 붙이세요. 최종 예측 CSV에�
 | `--freqs` | `D W M` | 예측할 주기 (일부만 가능, 예: `--freqs W M`) |
 | `--horizons` | `D=30 W=12 M=6` | 주기별 예측 스텝 수 |
 | `--backtest-windows` | `3` | 백테스트 창 수 (`--no-backtest`로 생략) |
+| `--backtest-step` | horizon | 주기별 창 간격 (예: `D=5 W=1`). horizon보다 작으면 창이 겹침 |
 | `--daily-freq` | `auto` | `D`(달력일) / `B`(영업일) |
 | `--fill-method` | `ffill` | 빠진 날 처리 (`ffill` / `none`) |
 | `--period-anchor` | `auto` | 주간·월간 기준: `calendar`(금요일·월말) / `latest`(마지막 날짜 기준 1주·1개월) / `auto` |

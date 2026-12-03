@@ -75,6 +75,9 @@ class Config:
     freqs: list[str] = field(default_factory=lambda: ["D", "W", "M"])
     horizons: dict[str, int] = field(default_factory=lambda: dict(DEFAULT_HORIZONS))
     backtest_windows: int = 3
+    # 백테스트 창 사이 간격(스텝 수) — 주기별. 없으면 horizon과 같음(창이 겹치지 않음).
+    # horizon보다 작게 주면 창이 겹치지만, 예측 기간이 달라도 같은 평가 구간·같은 시작 시점으로 비교할 수 있음
+    backtest_step: dict[str, int] = field(default_factory=dict)
     daily_freq: str = "auto"  # auto | D (달력일) | B (영업일)
     fill_method: str = "ffill"  # ffill | none
     keep_incomplete_period: bool = False
@@ -597,15 +600,29 @@ def compute_metrics(df: pd.DataFrame, q_lo: float | None, q_hi: float | None) ->
     return out
 
 
+def backtest_step(cfg: Config, fd: FreqData) -> int:
+    """백테스트 창 간격 (지정하지 않으면 horizon → 창이 겹치지 않음)."""
+    step = int(cfg.backtest_step.get(fd.key, fd.horizon))
+    if step < 1:
+        raise ValueError(f"[{FREQ_KO[fd.key]}] 백테스트 간격은 1 이상이어야 합니다 (현재 {step}).")
+    return step
+
+
 def run_backtest(
     pipe, fd: FreqData, cfg: Config, covariate_cols: list[str], future_covs: list[str]
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """최근 구간을 겹치지 않는 n개 창으로 떼어 내 예측 → 실제값과 비교 (rolling-origin).
+    """최근 구간을 n개 창으로 떼어 내 예측 → 실제값과 비교 (rolling-origin).
+    마지막 창은 데이터 끝에서 끝나고, 그 앞의 창들은 step(기본 = horizon, 겹치지 않음)씩 앞에서 시작합니다.
     모든 창을 item_id로 구분해 한 번의 호출로 일괄 예측합니다."""
     hist, h = fd.history, fd.horizon
+    step = backtest_step(cfg, fd)
     n = len(hist)
     min_context = max(2 * h, 10)
-    cutoffs = [n - i * h for i in range(cfg.backtest_windows, 0, -1) if n - i * h >= min_context]
+    cutoffs = [c for j in range(cfg.backtest_windows - 1, -1, -1) if (c := n - h - j * step) >= min_context]
+    if cutoffs and step != h:
+        span = f"{hist.index[cutoffs[0] - 1].date()} ~ {hist.index[cutoffs[-1] - 1].date()}"
+        overlap = "창끼리 겹침" if step < h else "창 사이에 빈 구간 있음"
+        print(f"  [{FREQ_KO[fd.key]}] 백테스트 창 {len(cutoffs)}개, {step}스텝 간격 (h={h}, {overlap}), 시작 시점 {span}")
     if not cutoffs:
         print(f"  ! [{FREQ_KO[fd.key]}] 데이터가 짧아 백테스트를 건너뜁니다 (필요: {min_context + h}개 이상, 현재 {n}개).")
         return pd.DataFrame(), pd.DataFrame()
@@ -665,6 +682,8 @@ def run_backtest(
     bt = pd.concat(preds).merge(actual, on=[ID_COL, TS_COL], how="inner")
     bt = bt.rename(columns={ID_COL: "window"})
     bt.insert(0, "freq", fd.name)
+    # 예측 스텝 (1 = 시작 시점 다음 첫 시점): 예측 기간별 오차를 보려면 이 열로 묶으면 됨
+    bt["step"] = hist.index.get_indexer(bt[TS_COL]) - hist.index.get_indexer(bt["cutoff"])
 
     rows = []
     for model, g in bt.groupby("model", sort=False):
@@ -745,6 +764,12 @@ def plot_backtest(fd: FreqData, bt: pd.DataFrame, cfg: Config, path: Path) -> No
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
+    # 창이 겹치면(--backtest-step < horizon) 그림이 겹쳐 보이지 않으므로, 마지막 창부터 겹치지 않는 창만 그림
+    cuts = sorted(bt["cutoff"].unique())
+    stride = -(-fd.horizon // backtest_step(cfg, fd))  # ceil(h / step)
+    shown = cuts[::-1][::stride][::-1]
+    n_all = len(cuts)
+    bt = bt[bt["cutoff"].isin(shown)]
     first_cut = bt["cutoff"].min()
     start_pos = max(0, fd.history.index.get_loc(first_cut) - 2 * fd.horizon)
     actual = fd.history[cfg.target].iloc[start_pos:]
@@ -765,7 +790,8 @@ def plot_backtest(fd: FreqData, bt: pd.DataFrame, cfg: Config, path: Path) -> No
                 _interval(ax, g[TS_COL], g["q_lo"], g["q_hi"], color, 0.15, bar)
     for cut in sorted(bt["cutoff"].unique()):
         ax.axvline(cut, color=C_MUTED, lw=1)
-    _style_axes(ax, f"Backtest ({fd.name}, {bt['window'].nunique()} windows x h={fd.horizon})", cfg.target)
+    note = f", showing {len(shown)} non-overlapping" if len(shown) < n_all else ""
+    _style_axes(ax, f"Backtest ({fd.name}, {n_all} windows x h={fd.horizon}{note})", cfg.target)
     fig.tight_layout()
     fig.savefig(path)
     plt.close(fig)
@@ -902,18 +928,23 @@ def run(cfg: Config, do_backtest: bool = True) -> None:
     print(f"\n완료. 결과 폴더: {cfg.output_dir.resolve()}")
 
 
-def parse_horizons(items: list[str] | None) -> dict[str, int]:
-    horizons = dict(DEFAULT_HORIZONS)
+def parse_freq_ints(items: list[str] | None, defaults: dict[str, int], option: str) -> dict[str, int]:
+    """'D=30 W=12 M=6' 형식 → {'D': 30, 'W': 12, 'M': 6} (defaults 위에 덮어씀)."""
+    out = dict(defaults)
     for item in items or []:
         try:
             k, v = item.split("=")
             k = k.strip().upper()
             if k not in DEFAULT_HORIZONS:
                 raise ValueError
-            horizons[k] = int(v)
+            out[k] = int(v)
         except ValueError:
-            raise SystemExit(f"--horizons 형식 오류: '{item}' (예: D=30 W=12 M=6)")
-    return horizons
+            raise SystemExit(f"{option} 형식 오류: '{item}' (예: D=30 W=12 M=6)")
+    return out
+
+
+def parse_horizons(items: list[str] | None) -> dict[str, int]:
+    return parse_freq_ints(items, DEFAULT_HORIZONS, "--horizons")
 
 
 def parse_args(argv: list[str] | None = None) -> tuple[Config, bool]:
@@ -935,6 +966,9 @@ def parse_args(argv: list[str] | None = None) -> tuple[Config, bool]:
     p.add_argument("--freqs", nargs="+", default=["D", "W", "M"], choices=["D", "W", "M"], help="예측할 주기")
     p.add_argument("--horizons", nargs="*", default=None, help="주기별 예측 스텝 수 (예: D=30 W=12 M=6)")
     p.add_argument("--backtest-windows", type=int, default=3, help="백테스트 창 개수 (0이면 생략)")
+    p.add_argument("--backtest-step", nargs="*", default=None,
+                   help="주기별 백테스트 창 간격 (예: D=5 W=1). 기본은 horizon과 같아 창이 겹치지 않음. "
+                        "예측 기간이 다른 실행끼리 같은 평가 구간으로 비교할 때 사용")
     p.add_argument("--no-backtest", action="store_true", help="백테스트 생략")
     p.add_argument("--daily-freq", default="auto", choices=["auto", "D", "B"],
                    help="일간 빈도: D=달력일, B=영업일(주말 제외), auto=자동 판단")
@@ -970,6 +1004,7 @@ def parse_args(argv: list[str] | None = None) -> tuple[Config, bool]:
         return_covariates=list(a.return_covariates or []),
         freqs=list(dict.fromkeys(f.upper() for f in a.freqs)),
         horizons=parse_horizons(a.horizons),
+        backtest_step=parse_freq_ints(a.backtest_step, {}, "--backtest-step"),
         backtest_windows=a.backtest_windows,
         daily_freq=a.daily_freq,
         fill_method=a.fill_method,
