@@ -1,0 +1,148 @@
+{
+  "config": {
+    "data_path": "data/sample_daily.csv",
+    "target": "target",
+    "date_col": "date",
+    "past_covariates": "['leading_index', 'fx_rate']",
+    "future_covariates": "['policy_rate']",
+    "future_data_path": "data/sample_future_covariates.csv",
+    "freqs": "['D', 'W', 'M']",
+    "horizons": "{'D': 30, 'W': 12, 'M': 6}",
+    "backtest_windows": "3",
+    "daily_freq": "auto",
+    "fill_method": "ffill",
+    "keep_incomplete_period": "False",
+    "quantiles": "[0.1, 0.5, 0.9]",
+    "model_id": "amazon/chronos-2",
+    "device": "auto",
+    "context_length": "None",
+    "output_dir": "outputs"
+  },
+  "results": {
+    "daily": {
+      "rule": "B",
+      "history_length": 2068,
+      "history_end": "2026-12-03",
+      "dropped_incomplete_period": null,
+      "forecast_start": "2026-12-04",
+      "forecast_end": "2027-01-14"
+    },
+    "weekly": {
+      "rule": "W-FRI",
+      "history_length": 413,
+      "history_end": "2026-11-27",
+      "dropped_incomplete_period": "2026-12-04",
+      "forecast_start": "2026-12-04",
+      "forecast_end": "2027-02-19"
+    },
+    "monthly": {
+      "rule": "ME",
+      "history_length": 95,
+      "history_end": "2026-11-30",
+      "dropped_incomplete_period": "2026-12-31",
+      "forecast_start": "2026-12-31",
+      "forecast_end": "2027-05-31"
+    }
+  },
+  "backtest_metrics": [
+    {
+      "freq": "daily",
+      "model": "chronos2_univariate",
+      "n_windows": 3,
+      "MAE": 3.7920620463053396,
+      "RMSE": 4.489449382192117,
+      "MAPE(%)": 3.428599316792252,
+      "coverage_80(%)": 83.33333333333334,
+      "n_points": 90,
+      "MAE_vs_naive": 1.0320876515233406
+    },
+    {
+      "freq": "daily",
+      "model": "chronos2_covariates",
+      "n_windows": 3,
+      "MAE": 3.059139248318143,
+      "RMSE": 3.87413628536167,
+      "MAPE(%)": 2.7464536286848653,
+      "coverage_80(%)": 87.77777777777777,
+      "n_points": 90,
+      "MAE_vs_naive": 0.8326076429988144
+    },
+    {
+      "freq": "daily",
+      "model": "naive_last_value",
+      "n_windows": 3,
+      "MAE": 3.6741666666666655,
+      "RMSE": 4.4484129467085705,
+      "MAPE(%)": 3.30938944899612,
+      "coverage_80(%)": NaN,
+      "n_points": 90,
+      "MAE_vs_naive": 1.0
+    },
+    {
+      "freq": "weekly",
+      "model": "chronos2_univariate",
+      "n_windows": 3,
+      "MAE": 4.880075037638347,
+      "RMSE": 5.718141222555571,
+      "MAPE(%)": 4.408199897652105,
+      "coverage_80(%)": 58.333333333333336,
+      "n_points": 36,
+      "MAE_vs_naive": 0.8633565682250577
+    },
+    {
+      "freq": "weekly",
+      "model": "chronos2_covariates",
+      "n_windows": 3,
+      "MAE": 3.4006782752143008,
+      "RMSE": 4.057618290108449,
+      "MAPE(%)": 3.0962709028308355,
+      "coverage_80(%)": 72.22222222222221,
+      "n_points": 36,
+      "MAE_vs_naive": 0.601629668126449
+    },
+    {
+      "freq": "weekly",
+      "model": "naive_last_value",
+      "n_windows": 3,
+      "MAE": 5.652444444444443,
+      "RMSE": 6.4932162934352755,
+      "MAPE(%)": 5.153201501625207,
+      "coverage_80(%)": NaN,
+      "n_points": 36,
+      "MAE_vs_naive": 1.0
+    },
+    {
+      "freq": "monthly",
+      "model": "chronos2_univariate",
+      "n_windows": 3,
+      "MAE": 4.386606913248699,
+      "RMSE": 5.843204363732515,
+      "MAPE(%)": 3.8586419539773784,
+      "coverage_80(%)": 77.77777777777779,
+      "n_points": 18,
+      "MAE_vs_naive": 0.5971286947726072
+    },
+    {
+      "freq": "monthly",
+      "model": "chronos2_covariates",
+      "n_windows": 3,
+      "MAE": 4.563834693060982,
+      "RMSE": 5.752174920537515,
+      "MAPE(%)": 4.0296038025680225,
+      "coverage_80(%)": 66.66666666666666,
+      "n_points": 18,
+      "MAE_vs_naive": 0.6212539001829958
+    },
+    {
+      "freq": "monthly",
+      "model": "naive_last_value",
+      "n_windows": 3,
+      "MAE": 7.346166666666663,
+      "RMSE": 8.095652945322636,
+      "MAPE(%)": 6.669377976490623,
+      "coverage_80(%)": NaN,
+      "n_points": 18,
+      "MAE_vs_naive": 1.0
+    }
+  ]
+}

@@ -1,0 +1,6 @@
+# GPU를 쓰려면 이 파일 설치 전에 https://pytorch.org 안내에 맞는 CUDA 버전 torch를 먼저 설치하세요.
+chronos-forecasting>=2.3
+pandas>=2.0
+numpy
+matplotlib
+openpyxl   # 입력 데이터가 .xlsx일 때만 필요
