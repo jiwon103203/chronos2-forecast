@@ -45,6 +45,7 @@ HISTORY_POINTS = {"D": 120, "W": 52, "M": 36}
 C_ACTUAL = "#257de0"  # 실제값 / 과거값
 C_COV = "#f47230"  # Chronos-2 + 공변량
 C_UNI = "#00b894"  # Chronos-2 단변량
+C_ARIMA = "#f2a600"  # ARIMA 기준선
 C_GRID = "#e6e6e6"
 C_MUTED = "#8a8a8a"
 C_TEXT = "#191919"
@@ -57,7 +58,8 @@ C_TEXT = "#191919"
 class Config:
     data_path: Path
     target: str
-    date_col: str = "date"
+    date_col: str = "auto"  # auto → date/Date 컬럼 또는 첫 번째 날짜형 컬럼
+    sheets: list[str] | None = None  # 엑셀 시트 선택 (None → 전체 시트 병합)
     past_covariates: list[str] | None = None  # None → 자동(나머지 숫자형 컬럼 전부)
     future_covariates: list[str] = field(default_factory=list)
     future_data_path: Path | None = None
@@ -72,6 +74,12 @@ class Config:
     device: str = "auto"
     context_length: int | None = None
     output_dir: Path = Path("outputs")
+    # ARIMA 기준선
+    arima: bool = True
+    arima_max_train: int = 1000  # ARIMA 학습에 쓰는 최근 관측치 수 (Chronos-2와 달리 긴 과거가 오히려 해가 되고 느림)
+    arima_max_pq: int = 2  # p, q 탐색 범위 0..N (AIC 기준 선택)
+    arima_max_d: int = 2  # 차분 차수 상한 (1로 두면 가격 시계열에서 추세 과잉 외삽 방지)
+    arima_log: bool = False  # 로그 변환 후 적합 (가격처럼 양수·비율 변동인 시계열에 유용)
 
 
 @dataclass
@@ -91,31 +99,84 @@ class FreqData:
 # --------------------------------------------------------------------------------------
 # 데이터 읽기 / 정리
 # --------------------------------------------------------------------------------------
-def read_table(path: Path) -> pd.DataFrame:
+def read_tables(path: Path, sheets: list[str] | None = None) -> list[tuple[str, pd.DataFrame]]:
+    """파일을 (이름, DataFrame) 목록으로 읽기. 엑셀은 시트별로 따로 읽습니다."""
     suffix = path.suffix.lower()
     if suffix in (".csv", ".txt"):
-        return pd.read_csv(path)
+        return [(path.stem, pd.read_csv(path))]
     if suffix in (".xlsx", ".xls"):
-        return pd.read_excel(path)  # openpyxl 필요
+        book = pd.read_excel(path, sheet_name=None)  # openpyxl 필요
+        if sheets:
+            missing = [s for s in sheets if s not in book]
+            if missing:
+                raise ValueError(f"'{path.name}'에 시트가 없습니다: {missing} (시트 목록: {list(book)})")
+            book = {s: book[s] for s in sheets}
+        return [(name, df) for name, df in book.items() if not df.dropna(how="all").empty]
     if suffix == ".parquet":
-        return pd.read_parquet(path)
+        return [(path.stem, pd.read_parquet(path))]
     raise ValueError(f"지원하지 않는 파일 형식입니다: {path} (csv / xlsx / parquet 지원)")
 
 
-def load_daily(path: Path, date_col: str) -> pd.DataFrame:
-    raw = read_table(path)
-    if date_col not in raw.columns:
-        raise ValueError(f"'{path.name}'에 날짜 컬럼 '{date_col}'이 없습니다. 컬럼 목록: {list(raw.columns)}")
-    df = raw.copy()
-    df[date_col] = pd.to_datetime(df[date_col]).dt.normalize()
-    df = df.sort_values(date_col).drop_duplicates(subset=date_col, keep="last")
-    return df.set_index(date_col)
+def _find_date_col(df: pd.DataFrame, date_col: str, where: str) -> str:
+    if date_col != "auto":
+        if date_col not in df.columns:
+            raise ValueError(f"{where}에 날짜 컬럼 '{date_col}'이 없습니다. 컬럼 목록: {list(df.columns)}")
+        return date_col
+    for c in df.columns:  # 'date' / 'Date' / 'DATE' ...
+        if str(c).strip().lower() in ("date", "datetime", "timestamp", "날짜", "일자"):
+            return c
+    first = df.columns[0]
+    if pd.to_datetime(df[first], errors="coerce").notna().mean() > 0.9:
+        return first
+    raise ValueError(f"{where}에서 날짜 컬럼을 찾지 못했습니다. --date-col로 지정해주세요. 컬럼 목록: {list(df.columns)}")
+
+
+def load_daily(path: Path, date_col: str = "auto", sheets: list[str] | None = None) -> pd.DataFrame:
+    """일간 데이터 로드. 엑셀에 시트가 여러 개면 (시트마다 날짜+변수) 날짜 기준으로 모두 병합합니다.
+    변수마다 거래일 달력(한국/미국 휴일)이 달라도 합집합 날짜로 병합되고, 빈 칸은 이후 직전값으로 채웁니다."""
+    frames = []
+    for name, raw in read_tables(path, sheets):
+        dcol = _find_date_col(raw, date_col, f"'{path.name}' [{name}]")
+        df = raw.copy()
+        df[dcol] = pd.to_datetime(df[dcol], errors="coerce").dt.normalize()
+        df = df.dropna(subset=[dcol]).sort_values(dcol).drop_duplicates(subset=dcol, keep="last")
+        df = df.set_index(dcol)
+        df.index.name = TS_COL
+        df.columns = [str(c).strip() for c in df.columns]
+        df = df.loc[:, [not c.startswith("Unnamed") for c in df.columns]]  # 엑셀의 빈 열 제거
+        frames.append((name, df))
+
+    if len(frames) == 1:
+        return frames[0][1]
+    # 시트 간 컬럼 이름이 겹치면 '시트명.컬럼명'으로 구분
+    seen: dict[str, int] = {}
+    for _, df in frames:
+        for c in df.columns:
+            seen[c] = seen.get(c, 0) + 1
+    merged = []
+    for name, df in frames:
+        merged.append(df.rename(columns={c: f"{name}.{c}" for c in df.columns if seen[c] > 1}))
+    return pd.concat(merged, axis=1, join="outer", sort=True)
 
 
 def detect_daily_freq(index: pd.DatetimeIndex) -> str:
-    """주말 데이터가 거의 없으면 영업일(B), 아니면 달력일(D)로 판단."""
-    weekend_share = float((index.dayofweek >= 5).mean())
+    """최근 약 2년(500행) 기준으로 주말 데이터가 거의 없으면 영업일(B), 아니면 달력일(D).
+    (예: 1998년 이전 한국 증시의 토요일 거래처럼 과거에만 있던 주말 데이터에 흔들리지 않도록)"""
+    recent = index[-500:]
+    weekend_share = float((recent.dayofweek >= 5).mean())
     return "B" if weekend_share < 0.02 else "D"
+
+
+def column_report(raw: pd.DataFrame, cols: list[str]) -> pd.DataFrame:
+    """변수별 데이터 기간 / 원래 주기 요약 (주기가 다른 변수, 늦게 시작하는 변수 점검용)."""
+    rows = []
+    for c in cols:
+        s = raw[c].dropna()
+        gap = s.index.to_series().diff().dt.days.median() if len(s) > 1 else np.nan
+        native = "일간" if gap <= 4 else "주간" if gap <= 8 else "월간" if gap <= 35 else "분기" if gap <= 100 else "그 이상"
+        rows.append({"column": c, "start": s.index.min().date(), "end": s.index.max().date(),
+                     "n": len(s), "주기(추정)": native})
+    return pd.DataFrame(rows)
 
 
 def month_end_alias() -> str:
@@ -317,6 +378,109 @@ def q_name(q: float) -> str:
 # --------------------------------------------------------------------------------------
 # 백테스트
 # --------------------------------------------------------------------------------------
+def _quiet(func):
+    """statsmodels의 수렴/빈도 경고를 숨김 (결과에는 영향 없음)."""
+    import functools
+
+    @functools.wraps(func)
+    def wrapper(*args, **kwargs):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return func(*args, **kwargs)
+    return wrapper
+
+
+@dataclass
+class ArimaResult:
+    order: tuple[int, int, int]
+    trend: str
+    quantiles: dict[float, np.ndarray]  # 분위수 → 예측값 (정규분포 가정 예측구간)
+
+
+def _select_d(y: np.ndarray, max_d: int = 2) -> int:
+    """차분 차수 결정 (5% 수준, 최대 2). 검정: KPSS(귀무=정상), ADF(귀무=단위근).
+    - 1차 차분: 둘 중 하나라도 비정상을 가리키면 차분 → 가격 수준을 정상으로 오판하는 것을 방지
+    - 2차 차분: 둘 다 비정상을 가리킬 때만 → 급등락 구간에서의 과대 차분(추세 과잉 외삽) 방지"""
+    from statsmodels.tsa.stattools import adfuller, kpss
+
+    d, series = 0, y[~np.isnan(y)]
+    while d < max_d:
+        try:
+            kpss_p = kpss(series, regression="c", nlags="auto")[1]
+            adf_p = adfuller(series, autolag="AIC")[1]
+        except Exception:
+            break
+        nonstationary = [kpss_p < 0.05, adf_p >= 0.05]
+        if not (any(nonstationary) if d == 0 else all(nonstationary)):
+            break
+        series, d = np.diff(series), d + 1
+    return d
+
+
+@_quiet
+def select_arima_order(y: np.ndarray, cfg: Config) -> tuple[tuple[int, int, int], str]:
+    """auto-ARIMA (비계절): d는 KPSS+ADF 검정, (p, q)와 추세항은 AIC 최소로 선택."""
+    from statsmodels.tsa.arima.model import ARIMA
+
+    d = _select_d(y, cfg.arima_max_d)
+    trends = {0: ["c"], 1: ["n", "t"], 2: ["n"]}[d]  # d=1의 't'는 drift(평균 증가율)
+    best, best_aic = ((1, d, 0), trends[0]), np.inf
+    for p in range(cfg.arima_max_pq + 1):
+        for q in range(cfg.arima_max_pq + 1):
+            for trend in trends:
+                try:
+                    res = ARIMA(y, order=(p, d, q), trend=trend).fit()
+                except Exception:
+                    continue
+                if np.isfinite(res.aic) and res.aic < best_aic:
+                    best, best_aic = ((p, d, q), trend), res.aic
+    return best
+
+
+@_quiet
+def arima_forecast(
+    y: pd.Series,
+    horizon: int,
+    cfg: Config,
+    exog: pd.DataFrame | None = None,
+    exog_future: pd.DataFrame | None = None,
+    order: tuple[tuple[int, int, int], str] | None = None,
+) -> ArimaResult:
+    """ARIMA(또는 미래 공변량을 외생변수로 쓰는 ARIMAX) 예측.
+    - 최근 arima_max_train개 관측치만 사용
+    - order를 주지 않으면 auto-ARIMA로 선택 (ARIMAX는 같은 차수를 재사용)
+    - 분위수는 정규분포 가정: mean + z_q * se"""
+    from scipy.stats import norm
+    from statsmodels.tsa.arima.model import ARIMA
+
+    y = y.iloc[-cfg.arima_max_train :].astype(float)
+    if cfg.arima_log:
+        if (y <= 0).any():
+            raise ValueError("--arima-log는 타깃이 모두 양수일 때만 쓸 수 있습니다.")
+        y = np.log(y)
+    values = y.to_numpy()
+    if order is None:
+        order = select_arima_order(values, cfg)
+    (p, d, q), trend = order
+
+    ex = exf = None
+    if exog is not None:
+        ex = exog.iloc[-cfg.arima_max_train :].astype(float).ffill().bfill().to_numpy()
+        exf = exog_future.astype(float).ffill().bfill().to_numpy()
+    try:
+        res = ARIMA(values, exog=ex, order=(p, d, q), trend=trend).fit()
+    except Exception:  # 수렴 실패 시 단순 모형으로 대체
+        (p, d, q), trend = (0, 1, 0), "n"
+        res = ARIMA(values, exog=ex, order=(p, d, q), trend=trend).fit()
+    fc = res.get_forecast(horizon, exog=exf)
+    mean, se = np.asarray(fc.predicted_mean), np.asarray(fc.se_mean)
+    qs = {}
+    for qlev in cfg.quantiles:
+        v = mean + norm.ppf(qlev) * se
+        qs[qlev] = np.exp(v) if cfg.arima_log else v
+    return ArimaResult((p, d, q), trend, qs)
+
+
 def compute_metrics(df: pd.DataFrame, q_lo: float | None, q_hi: float | None) -> dict:
     y, p = df["actual"].to_numpy(float), df["median"].to_numpy(float)
     err = p - y
@@ -348,7 +512,9 @@ def run_backtest(
     if len(cutoffs) < cfg.backtest_windows:
         print(f"  ! [{FREQ_KO[fd.key]}] 데이터 길이 때문에 백테스트 창을 {len(cutoffs)}개만 사용합니다.")
 
-    uni_ctx, cov_ctx, cov_fut, actual_rows, naive_rows = [], [], [], [], []
+    uni_ctx, cov_ctx, cov_fut, actual_rows, naive_rows, arima_rows = [], [], [], [], [], []
+    q_lo, q_hi = min(cfg.quantiles), max(cfg.quantiles)
+    q_lo, q_hi = (q_lo, q_hi) if q_lo < 0.5 < q_hi else (None, None)
     for w, cut in enumerate(cutoffs, start=1):
         wid = f"w{w}"
         ctx, act = hist.iloc[:cut], hist.iloc[cut : cut + h]
@@ -365,9 +531,18 @@ def run_backtest(
         naive_rows.append(
             pd.DataFrame({ID_COL: wid, TS_COL: act.index, "median": ctx[cfg.target].iloc[-1]})
         )
-
-    q_lo, q_hi = min(cfg.quantiles), max(cfg.quantiles)
-    q_lo, q_hi = (q_lo, q_hi) if q_lo < 0.5 < q_hi else (None, None)
+        if cfg.arima:
+            # ARIMA: 타깃만 사용 (차수는 창마다 해당 시점까지의 데이터로 다시 선택 → 미래 정보 누수 없음)
+            ar = arima_forecast(ctx[cfg.target], h, cfg)
+            arima_rows.append(_arima_frame(ar, wid, act.index, "arima", q_lo, q_hi))
+            msg = f"    {wid} ARIMA{ar.order} trend={ar.trend}"
+            if future_covs:
+                # ARIMAX: 미래 공변량을 외생변수로 사용 (같은 차수 재사용)
+                arx = arima_forecast(ctx[cfg.target], h, cfg, exog=ctx[future_covs], exog_future=act[future_covs],
+                                     order=(ar.order, ar.trend))
+                arima_rows.append(_arima_frame(arx, wid, act.index, "arimax_future_covs", q_lo, q_hi))
+                msg += " (+ARIMAX)"
+            print(msg)
 
     def tidy(pred: pd.DataFrame, model: str) -> pd.DataFrame:
         out = pred[[ID_COL, TS_COL]].copy()
@@ -384,6 +559,7 @@ def run_backtest(
     naive = pd.concat(naive_rows)
     naive["q_lo"], naive["q_hi"], naive["model"] = np.nan, np.nan, "naive_last_value"
     preds.append(naive)
+    preds.extend(arima_rows)
 
     actual = pd.concat(actual_rows)
     bt = pd.concat(preds).merge(actual, on=[ID_COL, TS_COL], how="inner")
@@ -398,6 +574,15 @@ def run_backtest(
     if len(naive_mae) and naive_mae.iloc[0] > 0:
         metrics["MAE_vs_naive"] = metrics["MAE"] / naive_mae.iloc[0]
     return metrics, bt
+
+
+def _arima_frame(ar: ArimaResult, wid: str, index: pd.DatetimeIndex, model: str, q_lo, q_hi) -> pd.DataFrame:
+    return pd.DataFrame({
+        ID_COL: wid, TS_COL: index, "median": ar.quantiles[0.5],
+        "q_lo": ar.quantiles[q_lo] if q_lo is not None else np.nan,
+        "q_hi": ar.quantiles[q_hi] if q_hi is not None else np.nan,
+        "model": model,
+    })
 
 
 # --------------------------------------------------------------------------------------
@@ -428,12 +613,14 @@ def plot_forecast(fd: FreqData, forecast: pd.DataFrame, cfg: Config, path: Path,
     ax.plot(hist.index, hist.values, color=C_ACTUAL, lw=2, label="history")
     # 과거 마지막 점과 예측을 이어서 그리기
     x = [hist.index[-1], *forecast[TS_COL]]
-    ax.plot(x, [hist.iloc[-1], *forecast["median"]], color=C_COV, lw=2, label="forecast (median)")
+    ax.plot(x, [hist.iloc[-1], *forecast["median"]], color=C_COV, lw=2, label="Chronos-2 forecast (median)")
     if q_lo is not None:
         ax.fill_between(
             forecast[TS_COL], forecast[q_name(q_lo)], forecast[q_name(q_hi)],
             color=C_COV, alpha=0.18, lw=0, label=f"{int(q_lo*100)}-{int(q_hi*100)}% interval",
         )
+    if "arima_median" in forecast:
+        ax.plot(x, [hist.iloc[-1], *forecast["arima_median"]], color=C_ARIMA, lw=2, label="ARIMA baseline")
     ax.axvline(hist.index[-1], color=C_MUTED, lw=1)
     _style_axes(ax, f"Chronos-2 {fd.name} forecast - {cfg.target} (h={fd.horizon})", cfg.target)
     fig.tight_layout()
@@ -452,12 +639,14 @@ def plot_backtest(fd: FreqData, bt: pd.DataFrame, cfg: Config, path: Path) -> No
     actual = fd.history[cfg.target].iloc[start_pos:]
     fig, ax = plt.subplots(figsize=(12, 4.2), dpi=150)
     ax.plot(actual.index, actual.values, color=C_ACTUAL, lw=2, label="actual")
-    styles = {"chronos2_univariate": (C_UNI, "Chronos-2 univariate"), "chronos2_covariates": (C_COV, "Chronos-2 + covariates")}
+    styles = {"chronos2_univariate": (C_UNI, "Chronos-2 univariate"), "chronos2_covariates": (C_COV, "Chronos-2 + covariates"),
+              "arima": (C_ARIMA, "ARIMA")}
     for model, (color, label) in styles.items():
         sub = bt[bt["model"] == model]
         for i, (_, g) in enumerate(sub.groupby("window")):
             ax.plot(g[TS_COL], g["median"], color=color, lw=2, label=label if i == 0 else None)
-            if model == "chronos2_covariates" or "chronos2_covariates" not in set(bt["model"]):
+            main_model = "chronos2_covariates" if "chronos2_covariates" in set(bt["model"]) else "chronos2_univariate"
+            if model == main_model:
                 if g["q_lo"].notna().all():
                     ax.fill_between(g[TS_COL], g["q_lo"], g["q_hi"], color=color, alpha=0.15, lw=0)
     for cut in sorted(bt["cutoff"].unique()):
@@ -479,7 +668,7 @@ def run(cfg: Config, do_backtest: bool = True) -> None:
     q_lo, q_hi = (q_lo, q_hi) if q_lo < 0.5 < q_hi else (None, None)
 
     # 1) 데이터 로드
-    raw = load_daily(cfg.data_path, cfg.date_col)
+    raw = load_daily(cfg.data_path, cfg.date_col, cfg.sheets)
     past_covs, future_covs = resolve_columns(cfg, raw)
     covariate_cols = past_covs + future_covs
     raw = raw[[cfg.target, *covariate_cols]]
@@ -498,6 +687,20 @@ def run(cfg: Config, do_backtest: bool = True) -> None:
     print(f"과거 공변량  : {past_covs or '(없음)'}")
     print(f"미래 공변량  : {future_covs or '(없음)'}"
           + (f"  ← {cfg.future_data_path} (~{future_daily.index[-1].date()})" if future_covs else ""))
+
+    report = column_report(raw, [cfg.target, *covariate_cols])
+    print("\n변수별 데이터 기간 (원본 기준)")
+    print(report.to_string(index=False))
+    late = report.loc[report["start"] > report["start"].iloc[0], "column"].tolist()
+    if late:
+        print(f"  * {late}: 타깃보다 늦게 시작 → 그 이전 구간은 결측(NaN)으로 두고 Chronos-2가 처리합니다.")
+    stale = report.loc[report["end"] < daily.index[-1].date(), "column"].tolist()
+    if stale:
+        print(f"  * {stale}: 마지막 날짜가 타깃보다 이름 → 마지막 값으로 채워집니다 (예: 미국 지표의 시차/휴일).")
+    low = report.loc[~report["주기(추정)"].isin(["일간"]), "column"].tolist()
+    if low:
+        print(f"  * {low}: 일간보다 성긴 주기 → 다음 관측까지 직전 값이 유지되는 계단 형태로 들어갑니다.")
+    print()
 
     datasets: dict[str, FreqData] = {}
     for key in cfg.freqs:
@@ -535,6 +738,15 @@ def run(cfg: Config, do_backtest: bool = True) -> None:
         for q in cfg.quantiles:
             if q != 0.5:
                 forecast[q_name(q)] = pred[q_col(q)].to_numpy()
+        arima_info = None
+        if cfg.arima:
+            ar = arima_forecast(fd.history[cfg.target], fd.horizon, cfg)
+            forecast["arima_median"] = ar.quantiles[0.5]
+            for q in cfg.quantiles:
+                if q != 0.5:
+                    forecast[f"arima_{q_name(q)}"] = ar.quantiles[q]
+            arima_info = {"order": list(ar.order), "trend": ar.trend}
+            print(f"  ARIMA 기준선: ARIMA{ar.order} trend={ar.trend} (최근 {min(cfg.arima_max_train, len(fd.history))}개 관측치)")
         if future_covs:
             forecast = forecast.merge(fd.future_known.reset_index(), on=TS_COL, how="left")
 
@@ -549,6 +761,7 @@ def run(cfg: Config, do_backtest: bool = True) -> None:
             "dropped_incomplete_period": str(fd.dropped_period.date()) if fd.dropped_period is not None else None,
             "forecast_start": str(forecast[TS_COL].iloc[0].date()),
             "forecast_end": str(forecast[TS_COL].iloc[-1].date()),
+            "arima": arima_info,
         }
         print(f"  예측 구간: {forecast[TS_COL].iloc[0].date()} ~ {forecast[TS_COL].iloc[-1].date()}"
               f"  → {cfg.output_dir / f'forecast_{fd.name}.csv'}")
@@ -583,7 +796,8 @@ def parse_args(argv: list[str] | None = None) -> tuple[Config, bool]:
     )
     p.add_argument("--data", required=True, type=Path, help="일간 데이터 파일 (csv / xlsx / parquet)")
     p.add_argument("--target", required=True, help="예측할 타깃 컬럼명")
-    p.add_argument("--date-col", default="date", help="날짜 컬럼명")
+    p.add_argument("--date-col", default="auto", help="날짜 컬럼명 (auto: date/Date 또는 첫 번째 날짜형 컬럼)")
+    p.add_argument("--sheets", nargs="+", default=None, help="엑셀에서 읽을 시트 (기본: 모든 시트를 날짜 기준 병합)")
     p.add_argument("--past-covariates", nargs="*", default=None,
                    help="과거값만 아는 공변량 컬럼들. 생략하면 나머지 숫자형 컬럼 전부, 빈 값으로 주면 사용 안 함")
     p.add_argument("--future-covariates", nargs="*", default=[], help="미래값도 아는 공변량 컬럼들")
@@ -604,12 +818,18 @@ def parse_args(argv: list[str] | None = None) -> tuple[Config, bool]:
     p.add_argument("--device", default="auto", help="auto / cuda / cpu / mps")
     p.add_argument("--context-length", type=int, default=None, help="사용할 최대 과거 길이 (기본: 모델 최대 8192)")
     p.add_argument("--output-dir", type=Path, default=Path("outputs"), help="결과 저장 폴더")
+    p.add_argument("--no-arima", action="store_true", help="ARIMA 기준선 생략")
+    p.add_argument("--arima-max-train", type=int, default=1000, help="ARIMA 학습에 쓸 최근 관측치 수")
+    p.add_argument("--arima-max-pq", type=int, default=2, help="auto-ARIMA의 p, q 탐색 상한")
+    p.add_argument("--arima-max-d", type=int, default=2, help="auto-ARIMA의 차분 차수 상한")
+    p.add_argument("--arima-log", action="store_true", help="ARIMA를 로그 변환한 타깃에 적합 (양수 시계열)")
     a = p.parse_args(argv)
 
     cfg = Config(
         data_path=a.data,
         target=a.target,
         date_col=a.date_col,
+        sheets=a.sheets,
         past_covariates=a.past_covariates,
         future_covariates=a.future_covariates,
         future_data_path=a.future_data,
@@ -624,6 +844,11 @@ def parse_args(argv: list[str] | None = None) -> tuple[Config, bool]:
         device=a.device,
         context_length=a.context_length,
         output_dir=a.output_dir,
+        arima=not a.no_arima,
+        arima_max_train=a.arima_max_train,
+        arima_max_pq=a.arima_max_pq,
+        arima_max_d=a.arima_max_d,
+        arima_log=a.arima_log,
     )
     return cfg, not a.no_backtest
 

@@ -2,7 +2,8 @@
   "config": {
     "data_path": "data/sample_daily.csv",
     "target": "target",
-    "date_col": "date",
+    "date_col": "auto",
+    "sheets": "None",
     "past_covariates": "['leading_index', 'fx_rate']",
     "future_covariates": "['policy_rate']",
     "future_data_path": "data/sample_future_covariates.csv",
@@ -16,7 +17,12 @@
     "model_id": "amazon/chronos-2",
     "device": "auto",
     "context_length": "None",
-    "output_dir": "outputs"
+    "output_dir": "outputs",
+    "arima": "True",
+    "arima_max_train": "1000",
+    "arima_max_pq": "2",
+    "arima_max_d": "2",
+    "arima_log": "False"
   },
   "results": {
     "daily": {
@@ -25,7 +31,15 @@
       "history_end": "2026-12-03",
       "dropped_incomplete_period": null,
       "forecast_start": "2026-12-04",
-      "forecast_end": "2027-01-14"
+      "forecast_end": "2027-01-14",
+      "arima": {
+        "order": [
+          2,
+          1,
+          2
+        ],
+        "trend": "n"
+      }
     },
     "weekly": {
       "rule": "W-FRI",
@@ -33,7 +47,15 @@
       "history_end": "2026-11-27",
       "dropped_incomplete_period": "2026-12-04",
       "forecast_start": "2026-12-04",
-      "forecast_end": "2027-02-19"
+      "forecast_end": "2027-02-19",
+      "arima": {
+        "order": [
+          0,
+          1,
+          0
+        ],
+        "trend": "n"
+      }
     },
     "monthly": {
       "rule": "ME",
@@ -41,7 +63,15 @@
       "history_end": "2026-11-30",
       "dropped_incomplete_period": "2026-12-31",
       "forecast_start": "2026-12-31",
-      "forecast_end": "2027-05-31"
+      "forecast_end": "2027-05-31",
+      "arima": {
+        "order": [
+          2,
+          1,
+          2
+        ],
+        "trend": "t"
+      }
     }
   },
   "backtest_metrics": [
@@ -79,6 +109,28 @@
       "MAE_vs_naive": 1.0
     },
     {
+      "freq": "daily",
+      "model": "arima",
+      "n_windows": 3,
+      "MAE": 3.670532675773537,
+      "RMSE": 4.424869181391039,
+      "MAPE(%)": 3.306622392779718,
+      "coverage_80(%)": 84.44444444444444,
+      "n_points": 90,
+      "MAE_vs_naive": 0.999010934662791
+    },
+    {
+      "freq": "daily",
+      "model": "arimax_future_covs",
+      "n_windows": 3,
+      "MAE": 3.7012896774945463,
+      "RMSE": 4.445376963667825,
+      "MAPE(%)": 3.334444304479125,
+      "coverage_80(%)": 84.44444444444444,
+      "n_points": 90,
+      "MAE_vs_naive": 1.007382085051816
+    },
+    {
       "freq": "weekly",
       "model": "chronos2_univariate",
       "n_windows": 3,
@@ -112,6 +164,28 @@
       "MAE_vs_naive": 1.0
     },
     {
+      "freq": "weekly",
+      "model": "arima",
+      "n_windows": 3,
+      "MAE": 5.661695236497034,
+      "RMSE": 6.502292802321651,
+      "MAPE(%)": 5.161304808496411,
+      "coverage_80(%)": 77.77777777777779,
+      "n_points": 36,
+      "MAE_vs_naive": 1.001636600260916
+    },
+    {
+      "freq": "weekly",
+      "model": "arimax_future_covs",
+      "n_windows": 3,
+      "MAE": 5.542692561543559,
+      "RMSE": 6.468871276842986,
+      "MAPE(%)": 5.0246685676296154,
+      "coverage_80(%)": 69.44444444444444,
+      "n_points": 36,
+      "MAE_vs_naive": 0.9805832885259483
+    },
+    {
       "freq": "monthly",
       "model": "chronos2_univariate",
       "n_windows": 3,
@@ -143,6 +217,28 @@
       "coverage_80(%)": NaN,
       "n_points": 18,
       "MAE_vs_naive": 1.0
+    },
+    {
+      "freq": "monthly",
+      "model": "arima",
+      "n_windows": 3,
+      "MAE": 7.050933900071139,
+      "RMSE": 8.047774322182239,
+      "MAPE(%)": 6.259054978103987,
+      "coverage_80(%)": 66.66666666666666,
+      "n_points": 18,
+      "MAE_vs_naive": 0.9598113165693413
+    },
+    {
+      "freq": "monthly",
+      "model": "arimax_future_covs",
+      "n_windows": 3,
+      "MAE": 6.941853249095882,
+      "RMSE": 8.076940756549222,
+      "MAPE(%)": 6.136209259940638,
+      "coverage_80(%)": 72.22222222222221,
+      "n_points": 18,
+      "MAE_vs_naive": 0.9449626674813465
     }
   ]
 }
